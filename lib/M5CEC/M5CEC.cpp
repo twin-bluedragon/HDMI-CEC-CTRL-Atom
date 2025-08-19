@@ -1,23 +1,25 @@
 #include "M5CEC.h"
+#include <string.h>
 
-// ---- 内部ユーティリティ ----
+// ===== 内部ユーティリティ =====
 static inline void usDelay(uint32_t us) { delayMicroseconds(us); }
 static inline uint32_t usNow() { return micros(); }
 
-// トレランス判定の簡易ヘルパ（目安±X%）
+// 許容レンジ（±pct%）
 static bool inRange(uint32_t val, uint32_t target, uint32_t pct = 20) {
   uint32_t lo = (uint32_t)((uint64_t)target * (100 - pct) / 100);
   uint32_t hi = (uint32_t)((uint64_t)target * (100 + pct) / 100);
   return (val >= lo && val <= hi);
 }
 
-// ---- コンストラクタ／設定 ----
+// ===== コンストラクタ／デフォルトタイミング =====
 M5CEC::M5CEC(int pin)
 : _pin(pin), _la(0x0F),
   T_BIT(2400), T_SAMPLE(1050),
   T1_LOW(600), T0_LOW(1500),
   T_START_LOW(3700), T_START_TOT(4500),
-  _hasFrame(false), _rxSrc(0), _rxDst(0), _rxOpcode(0), _rxLen(0) {
+  _hasFrame(false), _rxSrc(0), _rxDst(0), _rxOpcode(0), _rxLen(0),
+  _psPending(false), _psTarget(0), _psDeadline(0) {
   memset(_rxOperands, 0, sizeof(_rxOperands));
 }
 
@@ -32,9 +34,10 @@ void M5CEC::setTimings(uint16_t tBitUs, uint16_t tSampleUs,
   T_START_TOT = tStartTotalUs;
 }
 
+// ===== 物理初期化 =====
 void M5CEC::idleHigh() {
-  pinMode(_pin, OUTPUT_OPEN_DRAIN);
-  digitalWrite(_pin, HIGH); // アイドル＝High
+  pinMode(_pin, OUTPUT_OPEN_DRAIN);   // ESP32: 疑似OD出力
+  digitalWrite(_pin, HIGH);           // アイドル＝High（外部プルアップ必須）
 }
 
 void M5CEC::init(uint8_t logicalAddr) {
@@ -42,13 +45,12 @@ void M5CEC::init(uint8_t logicalAddr) {
   idleHigh();
 }
 
-// ---- 送信 ----
+// ===== 送信 =====
 void M5CEC::startBit() {
   // Low(T_START_LOW) → High(残り) = T_START_TOT
   digitalWrite(_pin, LOW);
   usDelay(T_START_LOW);
   digitalWrite(_pin, HIGH);
-  // 余白（T_START_TOT - T_START_LOW）
   if (T_START_TOT > T_START_LOW) usDelay(T_START_TOT - T_START_LOW);
 }
 
@@ -72,19 +74,19 @@ void M5CEC::sendByte(uint8_t b) {
   for (int i = 7; i >= 0; --i) sendBit((b >> i) & 1);
 }
 
+// 8bit + EOM + ACK位置（ここでは常に1送信。ACK観測は実装簡略）
 void M5CEC::sendBlock(uint8_t b, bool eom) {
   sendByte(b);
   sendBit(eom ? 1 : 0); // EOM
-  sendBit(1);           // ACKビット位置（フォロワが0を引き下げる想定。ここでは常に1送信）
+  sendBit(1);           // ACKスロット（フォロワが0を引く想定）
 }
 
 void M5CEC::sftIdle(int bits) {
-  // 名目bit数分のアイドルを確保
   usDelay((uint32_t)T_BIT * (uint32_t)bits);
 }
 
 bool M5CEC::sendFrame(uint8_t dest, const uint8_t* data, size_t len) {
-  // 新規送信者のSFT: 5ビット
+  // 新規送信者のSFT: 5ビット以上
   sftIdle(5);
 
   // Start
@@ -101,9 +103,9 @@ bool M5CEC::sendFrame(uint8_t dest, const uint8_t* data, size_t len) {
     sendBlock(data[i], isLast /*EOM*/);
   }
 
-  // すぐ次を送るなら7、他に譲るなら5（ここでは7）
+  // 次を続けるなら7ビットSFT、他者へ譲るなら5ビットSFT（ここでは7）
   sftIdle(7);
-  return true; // ACKの実観測は未実装
+  return true;
 }
 
 bool M5CEC::sendImageViewOn() {
@@ -129,14 +131,12 @@ bool M5CEC::sendGiveDevicePowerStatus() {
   return sendFrame(0x00, &opcode, 1);
 }
 
-// ---- 受信（簡易ポーリング実装）----
-// 1ビット読み：現在位置からbit境界として進め、T_SAMPLE後に読んだ値で判定
+// ===== 受信（簡易ポーリング） =====
+// 1ビット読み：現在bit開始と見なし、T_SAMPLE後に読んだ値で判定
 bool M5CEC::readBit(bool* bitVal, uint32_t* nowUs) {
-  // 現在bit開始と見なし、T_SAMPLE待ってサンプル
   usDelay(T_SAMPLE);
   int v = digitalRead(_pin); // High=1, Low=0
   *bitVal = (v != 0);
-  // 残りビット期間を消化（T_BIT - T_SAMPLE）
   if (T_BIT > T_SAMPLE) usDelay(T_BIT - T_SAMPLE);
   *nowUs = usNow();
   return true;
@@ -156,7 +156,7 @@ bool M5CEC::readByte(uint8_t* out, uint32_t* nowUs) {
 bool M5CEC::readEomAck(bool* eom, uint32_t* nowUs) {
   bool e, ack;
   if (!readBit(&e, nowUs)) return false;   // EOM
-  if (!readBit(&ack, nowUs)) return false; // ACK（ここでは意味解釈しない）
+  if (!readBit(&ack, nowUs)) return false; // ACK（未使用）
   *eom = e;
   (void)ack;
   return true;
@@ -166,7 +166,7 @@ bool M5CEC::tryReceiveFrame() {
   // ラインがLowになったら「スタートビット候補」
   if (digitalRead(_pin) == HIGH) return false;
 
-  // Start BitのLow幅測定
+  // Start Bit の Low幅測定
   uint32_t t0 = usNow();
   while (digitalRead(_pin) == LOW) {
     if ((usNow() - t0) > (T_START_TOT * 2)) { // 異常に長いLow
@@ -185,7 +185,7 @@ bool M5CEC::tryReceiveFrame() {
   uint32_t totalWait = (T_START_TOT > lowDur) ? (T_START_TOT - lowDur) : 0;
   usDelay(totalWait);
 
-  // ここからHeaderブロック
+  // ここから Header ブロック
   uint32_t now = usNow();
   uint8_t header;
   if (!readByte(&header, &now)) return false;
@@ -202,11 +202,11 @@ bool M5CEC::tryReceiveFrame() {
   uint8_t len = 0;
 
   if (!eom) {
-    // 最初はopcode
+    // 最初は opcode
     if (!readByte(&opcode, &now)) return false;
     if (!readEomAck(&eom, &now)) return false;
 
-    // オペランド（EOM=1になるまで）
+    // オペランド（EOM=1 になるまで）
     while (!eom) {
       if (len >= M5CEC_MAX_OPERANDS) {
         // 受信あふれ→破棄
@@ -219,7 +219,7 @@ bool M5CEC::tryReceiveFrame() {
     }
   }
 
-  // ここまで来たらフレーム完成。保存して通知。
+  // 受信フレームを保存
   _rxSrc     = initiator;
   _rxDst     = dest;
   _rxOpcode  = opcode;
@@ -231,7 +231,6 @@ bool M5CEC::tryReceiveFrame() {
 }
 
 bool M5CEC::checkReceived() {
-  // アイドル→Lowの立ち下がりを見つける必要があるので、頻繁に呼んでください
   if (_hasFrame) return true; // 既に未取得フレームあり
   return tryReceiveFrame();
 }
@@ -248,17 +247,14 @@ bool M5CEC::getReceived(uint8_t* src, uint8_t* dst, uint8_t* opcode,
   return true;
 }
 
-// ---- 追加実装：isStandby ----
-// targetLogical へ <Give Device Power Status>(0x8F) を送り、
-// <Report Power Status>(0x90) を受け取ったら 0x01(Standby) で true を返す。
-// ※ タイムアウトや別opcodeの場合は false を返す（必要なら outStatus で判別可）
+// ===== ブロッキング版（互換） =====
 bool M5CEC::isStandby(uint8_t targetLogical, uint32_t timeoutMs, uint8_t* outStatus) {
-  // 要求を送信
-  uint8_t op = 0x8F; // <Give Device Power Status>
-  sendFrame(targetLogical, &op, 1);
+  // <Give Device Power Status> を送信
+  uint8_t op = 0x8F;
+  sendFrame(targetLogical & 0x0F, &op, 1);
 
   unsigned long start = millis();
-  while (millis() - start < timeoutMs) {
+  while ((millis() - start) < timeoutMs) {
     if (checkReceived()) {
       uint8_t src, dst, opcode, args[M5CEC_MAX_OPERANDS], n = 0;
       if (getReceived(&src, &dst, &opcode, args, &n)) {
@@ -268,8 +264,43 @@ bool M5CEC::isStandby(uint8_t targetLogical, uint32_t timeoutMs, uint8_t* outSta
         }
       }
     }
-    delay(2); // 軽いウェイトでポーリング
+    delay(2);
   }
-  if (outStatus) *outStatus = 0xFF; // タイムアウト等
+  if (outStatus) *outStatus = 0xFF; // タイムアウト
   return false;
+}
+
+// ===== 非ブロッキングAPI =====
+void M5CEC::beginPowerStatus(uint8_t target, uint32_t timeoutMs) {
+  uint8_t op = 0x8F;                          // <Give Device Power Status>
+  sendFrame(target & 0x0F, &op, 1);
+  _psPending  = true;
+  _psTarget   = target & 0x0F;
+  _psDeadline = millis() + timeoutMs;
+}
+
+int M5CEC::pollPowerStatus(uint8_t* outStatus) {
+  if (!_psPending) return -2;
+
+  // 受信前進
+  if (checkReceived()) {
+    uint8_t src, dst, opcode, args[M5CEC_MAX_OPERANDS], n = 0;
+    if (getReceived(&src, &dst, &opcode, args, &n)) {
+      if (opcode == 0x90 && n >= 1) {         // <Report Power Status>
+        if ((src & 0x0F) == _psTarget) {
+          if (outStatus) *outStatus = args[0]; // 0x00..0x03
+          _psPending = false;
+          return 1; // 完了
+        }
+      }
+    }
+  }
+
+  // タイムアウト
+  if ((int32_t)(millis() - _psDeadline) >= 0) {
+    _psPending = false;
+    return -1;
+  }
+
+  return 0; // 待ち
 }
